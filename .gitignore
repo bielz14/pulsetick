@@ -1,0 +1,24 @@
+# Local environment and secrets: never commit (use .env.example as the template)
+/.env
+/.env.local
+*.pem
+secrets/
+
+# Dependencies and build output
+node_modules/
+vendor/
+dist/
+coverage/
+*.tsbuildinfo
+
+# IDE and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local Claude Code session transcript
+docs/session-history.md
+
+# Empty CI/CD stubs (no jobs yet); GitHub would mark them as invalid workflows
+.github/workflows/deploy-*.yml

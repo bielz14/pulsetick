@@ -1,0 +1,314 @@
+# Local docker-compose configuration
+#
+# Routing (docker/nginx/default.conf):
+#   /api/booking/* -> booking-node:3001
+#   /api/*         -> core-symfony:8000
+#   /ws/*          -> realtime-node:3002
+#
+# Values come from .env (copy .env.example -> .env); defaults below match .env.example.
+
+name: pulsetick
+
+x-node-service: &node-service
+  working_dir: /app
+  command: ["npm", "run", "dev"]
+  restart: unless-stopped
+  networks: [backend]
+
+services:
+  # ---------------------------------------------------------------- infrastructure
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pulsetick}
+      POSTGRES_USER: ${POSTGRES_USER:-pulsetick}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # noeviction: seat locks (SET NX EX) and waiting-room sorted sets must never be
+    # silently evicted under memory pressure — fail writes loudly instead.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [backend]
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    restart: unless-stopped
+    hostname: rabbitmq # stable node name so the data volume survives restarts
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    ports:
+      - "5672:5672"   # AMQP
+      - "15672:15672" # management UI
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks: [backend]
+
+  # ---------------------------------------------------------------- application
+  booking-node:
+    <<: *node-service
+    build: ./services/booking-node
+    environment:
+      NODE_ENV: development
+      PORT: 3001
+      LOG_LEVEL: debug
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672}
+      EVENTS_EXCHANGE: pulsetick.events
+      SEAT_LOCK_TTL_SEC: ${SEAT_LOCK_TTL_SEC:-600} # same value in core-symfony (SeatReleased)
+      # Redis lock outlives the hold by this much: core-symfony (PostgreSQL) ends holds
+      # and announces it; only holds core never ended are swept after this grace.
+      HOLD_GRACE_SEC: ${HOLD_GRACE_SEC:-120}
+      # Access-token verification, local (docs/api-contracts/auth.md): public key only.
+      JWT_PUBLIC_KEY_FILE: /run/secrets/pulsetick-jwt/public.pem
+      # No DATABASE_URL on purpose: direct PostgreSQL access is forbidden here.
+    volumes:
+      - ./services/booking-node:/app
+      - /app/node_modules # keep node_modules from the image, not the host
+      - ./services/core-symfony/config/jwt/public:/run/secrets/pulsetick-jwt:ro
+    healthcheck:
+      # /health returns 503 until both Redis and the RabbitMQ publisher are ready.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3001/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  core-symfony:
+    build: ./services/core-symfony
+    restart: unless-stopped
+    working_dir: /var/www/html
+    # nginx proxies plain HTTP to core-symfony:8000 (not FastCGI), so the dev
+    # container serves HTTP directly on 8000.
+    # The RS256 key pair is created on first start (no-op once it exists):
+    #   config/jwt/private.pem        stays in core-symfony
+    #   config/jwt/public/public.pem  mounted read-only into booking-node / realtime-node
+    command:
+      - sh
+      - -c
+      - php bin/console lexik:jwt:generate-keypair --skip-if-exists && exec php -S 0.0.0.0:8000 -t public
+    environment: &core-env
+      APP_ENV: ${APP_ENV:-dev}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://pulsetick:secret@postgres:5432/pulsetick?serverVersion=16&charset=utf8}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      MESSENGER_TRANSPORT_DSN: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672}/%2f/messages
+      SEAT_LOCK_TTL_SEC: ${SEAT_LOCK_TTL_SEC:-600} # same value as booking-node
+      # Encrypts config/jwt/private.pem; must be the value the key was generated with.
+      JWT_PASSPHRASE: ${JWT_PASSPHRASE:-dev-only-jwt-passphrase-change-me}
+      # Payment provider adapter (App\Payment\PaymentProvider) and its webhook signing secret.
+      PAYMENT_PROVIDER: ${PAYMENT_PROVIDER:-sandbox}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-dev-only-webhook-secret-change-me}
+    volumes: &core-volumes
+      - ./services/core-symfony:/var/www/html
+      - ./docker/php/php.ini:/usr/local/etc/php/conf.d/zz-pulsetick.ini:ro
+      # Shared RabbitMQ contract for tests/Contract (same relative path as in the repo).
+      - ./docs/api-contracts:/var/docs/api-contracts:ro
+    depends_on: &core-depends
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks: [backend]
+
+  core-worker:
+    build: ./services/core-symfony
+    restart: unless-stopped
+    working_dir: /var/www/html
+    # Long-lived Messenger daemon: memory/time limits force periodic restarts
+    # to contain leaks (restart policy brings it back).
+    command:
+      - php
+      - bin/console
+      - messenger:consume
+      - seat_events # SeatReserved + SeatReleased, one queue to keep their order
+      - async
+      - --memory-limit=256M
+      - --time-limit=3600
+      - -vv
+    environment: *core-env
+    volumes: *core-volumes
+    depends_on: *core-depends
+    networks: [backend]
+
+  # Outbox relay: OrderPaid / SeatReleased / SalesOpened / SalesClosed from the outbox table to
+  # RabbitMQ. Own worker so it can block on PostgreSQL LISTEN (pg_notify on every
+  # insert) and publish milliseconds after the commit; --sleep only applies when
+  # a LISTEN wait times out empty.
+  core-outbox-relay:
+    build: ./services/core-symfony
+    restart: unless-stopped
+    working_dir: /var/www/html
+    command:
+      - php
+      - bin/console
+      - messenger:consume
+      - outbox
+      - --sleep=0.05
+      - --memory-limit=128M
+      - --time-limit=3600
+    environment: *core-env
+    volumes: *core-volumes
+    depends_on: *core-depends
+    networks: [backend]
+
+  # PostgreSQL arbiter of seat holds: ends lapsed holds every 200 ms
+  # (SeatReleased "expired"), closes sales of started concerts (SalesClosed),
+  # retries pending refunds. Safe to scale: rows are claimed with SKIP LOCKED.
+  core-expirer:
+    build: ./services/core-symfony
+    restart: unless-stopped
+    working_dir: /var/www/html
+    command: ["php", "bin/console", "app:holds:expire", "--interval-ms=200", "--time-limit=3600"]
+    environment: *core-env
+    volumes: *core-volumes
+    depends_on: *core-depends
+    networks: [backend]
+
+  # Safety-net sweep every 60 s (App\Scheduler\MaintenanceSchedule): expires
+  # holds/orders whose SeatReleased never arrived, purges processed_messages.
+  # Own process so a seat_events backlog cannot starve it.
+  core-scheduler:
+    build: ./services/core-symfony
+    restart: unless-stopped
+    working_dir: /var/www/html
+    command:
+      - php
+      - bin/console
+      - messenger:consume
+      - scheduler_maintenance
+      - --memory-limit=128M
+      - --time-limit=3600
+    environment: *core-env
+    volumes: *core-volumes
+    depends_on: *core-depends
+    networks: [backend]
+
+  realtime-node:
+    <<: *node-service
+    build: ./services/realtime-node
+    environment:
+      NODE_ENV: development
+      PORT: 3002
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379} # @socket.io/redis-adapter
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://guest:guest@rabbitmq:5672}
+      # Access-token verification, local (docs/api-contracts/auth.md): public key only.
+      JWT_PUBLIC_KEY_FILE: /run/secrets/pulsetick-jwt/public.pem
+    volumes:
+      - ./services/realtime-node:/app
+      - /app/node_modules
+      - ./services/core-symfony/config/jwt/public:/run/secrets/pulsetick-jwt:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    working_dir: /app
+    command: ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "5173"]
+    # Usually opened through nginx (http://localhost:${NGINX_PORT}/). When opened directly
+    # on :5173, Vite's own /api and /ws proxy must reach nginx inside the network.
+    environment:
+      PULSETICK_GATEWAY: http://nginx:80
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    networks: [backend]
+
+  # ---------------------------------------------------------------- monitoring
+  # Scrapes realtime-node /metrics; alert rules in docker/prometheus/alerts.yml.
+  # UI: http://localhost:9090 (Alerts tab). No Alertmanager yet: alerts are not routed anywhere.
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docker/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - realtime-node
+    networks: [backend]
+
+  # ---------------------------------------------------------------- edge
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    # nginx resolves upstream hosts at startup — all four must exist.
+    depends_on:
+      booking-node:
+        condition: service_healthy
+      core-symfony:
+        condition: service_started
+      realtime-node:
+        condition: service_started
+      frontend:
+        condition: service_started
+    networks: [backend]
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:
+  rabbitmq-data:
+  prometheus-data:
