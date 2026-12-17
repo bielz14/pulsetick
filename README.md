@@ -75,5 +75,5 @@ docker compose run --rm --no-deps \
 ## Production
 
 The production setup (prebuilt images, one role per server: PostgreSQL, Redis, RabbitMQ,
-core API, workers, booking, realtime, gateway, monitoring) is maintained separately from this
-development repository.
+core API, workers, booking, realtime, gateway, monitoring) lives in a separate repository:
+[bielz14/pulsetick-prod](https://github.com/bielz14/pulsetick-prod).
